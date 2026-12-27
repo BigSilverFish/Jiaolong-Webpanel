@@ -1,8 +1,12 @@
 package com.jiaolong.panel
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -18,6 +22,8 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -32,17 +38,12 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.activity.ComponentActivity
-import androidx.activity.OnBackPressedCallback
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-class MainActivity : ComponentActivity() {
+class MainActivity : Activity() {
 
     private companion object {
         const val PREFS_NAME = "jiaolong_panel_prefs"
@@ -71,6 +72,9 @@ class MainActivity : ComponentActivity() {
     private val probeInFlight = AtomicBoolean(false)
 
     @Volatile
+    private var isActivityDestroyed = false
+
+    @Volatile
     private var isOfflineMode = false
 
     @Volatile
@@ -83,13 +87,17 @@ class MainActivity : ComponentActivity() {
     private var currentLoadFailed = false
 
     private var connectivityManager: ConnectivityManager? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var networkCallback: Any? = null
+    private var legacyNetworkReceiver: BroadcastReceiver? = null
+
+    private fun isUiDead(): Boolean =
+        isFinishing || isActivityDestroyed || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed)
 
     private inner class NativeBridge {
         @JavascriptInterface
         fun setConnectionState(connected: Boolean) {
             mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
+                if (isUiDead()) return@post
                 hasJsBridgeSignal = true
                 stopOnlineCheck()
                 if (isPcOnline != connected) {
@@ -102,14 +110,14 @@ class MainActivity : ComponentActivity() {
 
     private val offlineProbeRunnable = object : Runnable {
         override fun run() {
-            if (!isOfflineMode || isFinishing || isDestroyed) return
+            if (!isOfflineMode || isUiDead()) return
             triggerProbeAndReconnect(scheduleNext = true)
         }
     }
 
     private val onlineCheckRunnable = object : Runnable {
         override fun run() {
-            if (isOfflineMode || hasJsBridgeSignal || isFinishing || isDestroyed) return
+            if (isOfflineMode || hasJsBridgeSignal || isUiDead()) return
             if (!probeInFlight.compareAndSet(false, true)) {
                 scheduleNextOnlineCheck()
                 return
@@ -124,7 +132,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 mainHandler.post {
-                    if (isFinishing || isDestroyed || isOfflineMode || hasJsBridgeSignal) return@post
+                    if (isUiDead() || isOfflineMode || hasJsBridgeSignal) return@post
                     if (isPcOnline != ok) {
                         isPcOnline = ok
                         updateKeepScreenOnFlag()
@@ -159,8 +167,12 @@ class MainActivity : ComponentActivity() {
                 builtInZoomControls = false
                 displayZoomControls = false
                 cacheMode = WebSettings.LOAD_DEFAULT
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                mediaPlaybackRequiresUserGesture = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
+                    mediaPlaybackRequiresUserGesture = false
+                }
             }
 
             addJavascriptInterface(NativeBridge(), "JiaoLongNative")
@@ -184,7 +196,13 @@ class MainActivity : ComponentActivity() {
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
-                ): Boolean = handleCustomScheme(request?.url?.toString())
+                ): Boolean {
+                    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        handleCustomScheme(request?.url?.toString())
+                    } else {
+                        false
+                    }
+                }
 
                 @Deprecated("Deprecated in Java")
                 override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean =
@@ -247,18 +265,20 @@ class MainActivity : ComponentActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTextColor(Color.parseColor("#E2E8F0"))
             alpha = 0.28f
-            background = GradientDrawable().apply {
+            val bg = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#CC111827"))
                 setStroke(dp(1), Color.parseColor("#5500E5FF"))
             }
+            @Suppress("DEPRECATION")
+            setBackgroundDrawable(bg)
             setPadding(0, 0, 0, 0)
             setOnClickListener { showSettingsDialog() }
         }
 
         val fabSize = dp(38)
-        val fabParams = FrameLayout.LayoutParams(fabSize, fabSize, Gravity.BOTTOM or Gravity.END).apply {
-            marginEnd = dp(14)
+        val fabParams = FrameLayout.LayoutParams(fabSize, fabSize, Gravity.BOTTOM or Gravity.RIGHT).apply {
+            rightMargin = dp(14)
             bottomMargin = dp(14)
         }
 
@@ -275,22 +295,19 @@ class MainActivity : ComponentActivity() {
         applyImmersiveMode()
         registerNetworkWatcher()
 
-        onBackPressedDispatcher.addCallback(
-            this,
-            object : OnBackPressedCallback(true) {
-                override fun handleOnBackPressed() {
-                    if (webView.canGoBack()) {
-                        webView.goBack()
-                    } else {
-                        finish()
-                    }
-                }
-            }
-        )
-
         loadUrlSmart()
         if (!hasConfigured) {
             showSettingsDialog()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (::webView.isInitialized && webView.canGoBack()) {
+            webView.goBack()
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
         }
     }
 
@@ -324,6 +341,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        isActivityDestroyed = true
         stopOnlineCheck()
         stopOfflineProbe()
         unregisterNetworkWatcher()
@@ -371,7 +389,6 @@ class MainActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     private fun applyImmersiveMode() {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
@@ -379,13 +396,17 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val controller = WindowInsetsControllerCompat(window, window.decorView)
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-            controller.isAppearanceLightStatusBars = false
-            controller.isAppearanceLightNavigationBars = false
-        } else {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.apply {
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsets.Type.systemBars())
+                setSystemBarsAppearance(
+                    0,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                )
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
             window.decorView.systemUiVisibility = (
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                     or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
@@ -393,6 +414,16 @@ class MainActivity : ComponentActivity() {
                     or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                     or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                     or View.SYSTEM_UI_FLAG_FULLSCREEN
+                )
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LOW_PROFILE
                 )
         }
     }
@@ -434,14 +465,14 @@ class MainActivity : ComponentActivity() {
 
     private fun scheduleNextProbe(delayMs: Long) {
         mainHandler.removeCallbacks(offlineProbeRunnable)
-        if (isOfflineMode && !isFinishing && !isDestroyed) {
+        if (isOfflineMode && !isUiDead()) {
             mainHandler.postDelayed(offlineProbeRunnable, delayMs)
         }
     }
 
     private fun scheduleNextOnlineCheck() {
         mainHandler.removeCallbacks(onlineCheckRunnable)
-        if (!isOfflineMode && !hasJsBridgeSignal && !isFinishing && !isDestroyed) {
+        if (!isOfflineMode && !hasJsBridgeSignal && !isUiDead()) {
             mainHandler.postDelayed(onlineCheckRunnable, FALLBACK_CHECK_INTERVAL_MS)
         }
     }
@@ -474,7 +505,7 @@ class MainActivity : ComponentActivity() {
             }
 
             mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
+                if (isUiDead()) return@post
                 if (reachableUrl != null) {
                     stopOfflineProbe()
                     activeUrl = reachableUrl
@@ -507,41 +538,67 @@ class MainActivity : ComponentActivity() {
 
     private fun notifyWebViewOnline() {
         mainHandler.post {
-            if (!isFinishing && !isDestroyed && !isOfflineMode) {
-                webView.evaluateJavascript(
-                    "window.dispatchEvent(new Event('online'));",
-                    null
-                )
+            if (!isUiDead() && !isOfflineMode) {
+                val js = "try{window.dispatchEvent(new Event('online'));}catch(e){}"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                    webView.evaluateJavascript(js, null)
+                } else {
+                    webView.loadUrl("javascript:$js")
+                }
             }
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun registerNetworkWatcher() {
         try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            connectivityManager = cm
-            val callback = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    mainHandler.post {
-                        if (isOfflineMode) {
-                            triggerProbeAndReconnect(scheduleNext = true)
-                        } else {
-                            notifyWebViewOnline()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+                connectivityManager = cm
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        mainHandler.post {
+                            if (isOfflineMode) {
+                                triggerProbeAndReconnect(scheduleNext = true)
+                            } else {
+                                notifyWebViewOnline()
+                            }
                         }
                     }
-                }
 
-                override fun onLost(network: Network) {
-                    mainHandler.post {
-                        if (!hasJsBridgeSignal && isPcOnline) {
-                            isPcOnline = false
-                            updateKeepScreenOnFlag()
+                    override fun onLost(network: Network) {
+                        mainHandler.post {
+                            if (!hasJsBridgeSignal && isPcOnline) {
+                                isPcOnline = false
+                                updateKeepScreenOnFlag()
+                            }
                         }
                     }
                 }
+                networkCallback = callback
+                cm.registerNetworkCallback(NetworkRequest.Builder().build(), callback)
+            } else {
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context?, intent: Intent?) {
+                        val cm = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                        val connected = cm?.activeNetworkInfo?.isConnected == true
+                        mainHandler.post {
+                            if (connected) {
+                                if (isOfflineMode) {
+                                    triggerProbeAndReconnect(scheduleNext = true)
+                                } else {
+                                    notifyWebViewOnline()
+                                }
+                            } else if (!hasJsBridgeSignal && isPcOnline) {
+                                isPcOnline = false
+                                updateKeepScreenOnFlag()
+                            }
+                        }
+                    }
+                }
+                legacyNetworkReceiver = receiver
+                registerReceiver(receiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
             }
-            networkCallback = callback
-            cm.registerNetworkCallback(NetworkRequest.Builder().build(), callback)
         } catch (_: Exception) {
             // Some restricted ROMs may deny callback registration; polling still covers recovery.
         }
@@ -549,15 +606,21 @@ class MainActivity : ComponentActivity() {
 
     private fun unregisterNetworkWatcher() {
         try {
-            val cm = connectivityManager
-            val cb = networkCallback
-            if (cm != null && cb != null) {
-                cm.unregisterNetworkCallback(cb)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                val cm = connectivityManager
+                val cb = networkCallback as? ConnectivityManager.NetworkCallback
+                if (cm != null && cb != null) {
+                    cm.unregisterNetworkCallback(cb)
+                }
+                networkCallback = null
+            }
+            val receiver = legacyNetworkReceiver
+            if (receiver != null) {
+                unregisterReceiver(receiver)
+                legacyNetworkReceiver = null
             }
         } catch (_: Exception) {
             // Ignore unregister errors.
-        } finally {
-            networkCallback = null
         }
     }
 
@@ -573,21 +636,21 @@ class MainActivity : ComponentActivity() {
               <meta name="viewport" content="width=device-width,initial-scale=1" />
               <style>
                 body {
-                  margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+                  margin: 0; padding: 20px;
                   background: #090d16; color: #f1f5f9;
-                  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+                  font-family: sans-serif;
                 }
                 .card {
-                  max-width: 480px; margin: 20px; padding: 24px; border-radius: 16px;
-                  background: #111827; border: 1px solid rgba(148,163,184,0.2);
+                  max-width: 480px; margin: 12% auto 0; padding: 24px; border-radius: 16px;
+                  background: #111827; border: 1px solid #2b364a;
                 }
                 h1 { margin: 0 0 10px; font-size: 20px; color: #00e5ff; }
                 p { margin: 0 0 10px; font-size: 14px; color: #94a3b8; line-height: 1.5; word-break: break-all; }
                 .pulse { color: #4ade80; font-weight: 600; }
-                .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+                .actions { margin-top: 16px; }
                 a {
                   display: inline-block; padding: 11px 18px; border-radius: 10px; text-decoration: none;
-                  font-weight: 600; font-size: 14px;
+                  font-weight: 600; font-size: 14px; margin-right: 10px; margin-bottom: 8px;
                 }
                 .primary { background: #00e5ff; color: #04131a; }
                 .secondary { background: #1e293b; color: #f1f5f9; }
@@ -665,7 +728,7 @@ class MainActivity : ComponentActivity() {
         container.addView(keepOnCheck)
         container.addView(landscapeCheck)
 
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("蛟龙副屏连接设置")
             .setView(container)
             .setPositiveButton("保存并连接") { _, _ ->
@@ -690,10 +753,9 @@ class MainActivity : ComponentActivity() {
             .setNegativeButton("取消") { _, _ ->
                 applyImmersiveMode()
             }
-            .setOnDismissListener {
-                applyImmersiveMode()
-            }
-            .show()
+            .create()
+        dialog.setOnDismissListener { applyImmersiveMode() }
+        dialog.show()
     }
 
     private fun dp(value: Int): Int =

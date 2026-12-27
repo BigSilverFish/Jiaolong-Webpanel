@@ -42,7 +42,5 @@ kotlin {
 }
 
 dependencies {
-  implementation(libs.androidx.core.ktx)
-  implementation(libs.androidx.activity.ktx)
   testImplementation(libs.junit)
 }

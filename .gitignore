@@ -25,6 +25,9 @@ android-app/local.properties
 *.apk
 *.aab
 
+# Release packages
+release/
+
 # IDE & OS
 .vs/
 .idea/
